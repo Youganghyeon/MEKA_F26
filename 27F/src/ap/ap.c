@@ -14,9 +14,6 @@ void cliBoot(cli_args_t *args);
 
 #define SD_LOG_BUFFER_SIZE  4096U
 #define SD_LOG_LINE_SIZE     128U
-#define ADC_CHANNEL_COUNT      4U
-#define SAMPLE_INTERVAL_MS   10U
-#define ICM_SAMPLE_INTERVAL_MS 1U
 
 static char sd_log_filename[13];
 static FIL sd_log_file;
@@ -54,7 +51,7 @@ static bool sdLogFlush(void)
 
 static void sdLogStart(void)
 {
-	static const char header[] = "Time_ms,Type,ax_g,ay_g,az_g,FL_adc,FR_adc,BL_adc,BR_adc\r\n";
+	static const char header[] = "ax_mg,ay_mg,az_mg,mx_centi_uT,my_centi_uT,mz_centi_uT\r\n";
 	FILINFO file_info;
 	UINT bytes_written = 0;
 	FRESULT result = FR_NO_FILE;
@@ -114,19 +111,26 @@ static void sdLogStart(void)
 	sd_log_active = true;
 }
 
-static void floatToParts3(float value, const char **sign, uint32_t *whole, uint32_t *fraction)
+static void sdLogSample(const axises *accel, const axises *mag)
 {
-	int32_t scaled = (int32_t)(value * 1000.0f + (value >= 0.0f ? 0.5f : -0.5f));
-	uint32_t magnitude = (scaled < 0) ? (uint32_t)(-scaled) : (uint32_t)scaled;
+	char line[SD_LOG_LINE_SIZE];
+	int length;
+	int32_t ax_mg = (int32_t)(accel->x * 1000.0f);
+	int32_t ay_mg = (int32_t)(accel->y * 1000.0f);
+	int32_t az_mg = (int32_t)(accel->z * 1000.0f);
+	int32_t mx_centi_uT = (int32_t)(mag->x * 100.0f);
+	int32_t my_centi_uT = (int32_t)(mag->y * 100.0f);
+	int32_t mz_centi_uT = (int32_t)(mag->z * 100.0f);
 
-	*sign = (scaled < 0) ? "-" : "";
-	*whole = magnitude / 1000U;
-	*fraction = magnitude % 1000U;
-}
+	if (!sd_log_active)
+	{
+		return;
+	}
 
-static void sdLogAppendRecord(const char *line, int length)
-{
-	if (!sd_log_active || length <= 0 || (size_t)length >= SD_LOG_LINE_SIZE)
+	length = snprintf(line, sizeof(line), "%ld,%ld,%ld,%ld,%ld,%ld\r\n",
+			(long)ax_mg, (long)ay_mg, (long)az_mg,
+			(long)mx_centi_uT, (long)my_centi_uT, (long)mz_centi_uT);
+	if (length <= 0 || (size_t)length >= sizeof(line))
 	{
 		return;
 	}
@@ -138,50 +142,10 @@ static void sdLogAppendRecord(const char *line, int length)
 	memcpy(&sd_log_buffer[sd_log_used], line, (size_t)length);
 	sd_log_used += (UINT)length;
 
-	/* Flush before the next record would run out of room. */
-	if (sd_log_used >= SD_LOG_BUFFER_SIZE - SD_LOG_LINE_SIZE)
+	if (sd_log_used >= SD_LOG_BUFFER_SIZE)
 	{
 		(void)sdLogFlush();
 	}
-}
-
-static void sdLogLinearSample(const uint32_t adc_values[ADC_CHANNEL_COUNT])
-{
-	char line[SD_LOG_LINE_SIZE];
-	int length;
-
-	if (!sd_log_active)
-	{
-		return;
-	}
-	length = snprintf(line, sizeof(line), "%lu,ADC,,,,%lu,%lu,%lu,%lu\r\n",
-			(unsigned long)HAL_GetTick(),
-			(unsigned long)adc_values[0], (unsigned long)adc_values[1],
-			(unsigned long)adc_values[2], (unsigned long)adc_values[3]);
-	sdLogAppendRecord(line, length);
-}
-
-static void sdLogImuSample(const axises *accel)
-{
-	char line[SD_LOG_LINE_SIZE];
-	const char *ax_sign, *ay_sign, *az_sign;
-	uint32_t ax_whole, ax_fraction, ay_whole, ay_fraction, az_whole, az_fraction;
-	int length;
-
-	if (!sd_log_active)
-	{
-		return;
-	}
-	floatToParts3(accel->x, &ax_sign, &ax_whole, &ax_fraction);
-	floatToParts3(accel->y, &ay_sign, &ay_whole, &ay_fraction);
-	floatToParts3(accel->z, &az_sign, &az_whole, &az_fraction);
-
-	length = snprintf(line, sizeof(line), "%lu,IMU,%s%lu.%03lu,%s%lu.%03lu,%s%lu.%03lu,,,,\r\n",
-			(unsigned long)HAL_GetTick(),
-			ax_sign, (unsigned long)ax_whole, (unsigned long)ax_fraction,
-			ay_sign, (unsigned long)ay_whole, (unsigned long)ay_fraction,
-			az_sign, (unsigned long)az_whole, (unsigned long)az_fraction);
-	sdLogAppendRecord(line, length);
 }
 
 //cmd_t cmd;
@@ -196,22 +160,13 @@ void apInit(void)
 	//	istimOpen(DEF_TIM6);
 	spiOpen(_DEF_SPI1);
 	spiOpen(_DEF_SPI2);
-	if (!icm20948_init())
-	{
-		printf("[ICM20948] WHO_AM_I timeout; initialization skipped\r\n");
-	}
-	else if (!ak09916_init())
-	{
-		printf("[AK09916] WHO_AM_I timeout; initialization skipped\r\n");
-	}
-	if (!adcOpenAllChannels())
-	{
-		printf("[ADC] Failed to open ADC1 channels PA0-PA3\r\n");
-	}
+	icm20948_init();
+	ak09916_init();
+	LinearSOpen(DEF_BL);
 
 }
 axises my_accel;
-uint32_t adc_values[ADC_CHANNEL_COUNT];
+axises my_mag;
 
 volatile uint8_t Flag = 0;
 
@@ -222,35 +177,30 @@ float gx_rad, gy_rad, gz_rad;
 float ax_g, ay_g, az_g;          // 라디안이 아니라 g 단위 그대로 사용
 float mx_uT, my_uT, mz_uT;       // 라디안이 아니라 uT 단위 그대로 사용
 
-uint32_t previousMillis = 0;
-uint32_t previousImuMillis = 0;
-bool     Flag_1ms = false; /* Still referenced by the SysTick handler. */
+uint32_t adc_val;
+bool     Flag_1ms= false;
 
 void apMain(void)
 {
 	sdLogStart();
 	while(1)
 	{
-		uint32_t currentMillis = HAL_GetTick();
-		if ((uint32_t)(currentMillis - previousImuMillis) >= ICM_SAMPLE_INTERVAL_MS)
+		//		if(Is20msFlag(DEF_TIM6) == true)
+		//		{
+		if(gpioPinRead(2) && Flag_1ms)
 		{
-			previousImuMillis = currentMillis;
 			icm20948_accel_read_g(&my_accel);
-			sdLogImuSample(&my_accel);
+			ak09916_mag_read_uT(&my_mag);
+			sdLogSample(&my_accel, &my_mag);
+			//    gx_rad = my_gyro.x * (3.14159265f / 180.0f);
+			//    gy_rad = my_gyro.y * (3.14159265f / 180.0f);
+			//    gz_rad = my_gyro.z * (3.14159265f / 180.0f);
 			ax_g = my_accel.x;
 			ay_g = my_accel.y;
 			az_g = my_accel.z;
+			Flag_1ms = false;
+			adc_val = adcReceive(DEF_ADC1);
 		}
-
-		if ((uint32_t)(currentMillis - previousMillis) >= SAMPLE_INTERVAL_MS)
-		{
-			previousMillis = currentMillis;
-			if (adcReadAllChannels(adc_values))
-			{
-				sdLogLinearSample(adc_values);
-			}
-		}
-
 		cliMain();
 	}
 
